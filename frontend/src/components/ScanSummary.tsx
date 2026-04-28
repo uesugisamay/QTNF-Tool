@@ -1,26 +1,59 @@
 import { useSignalStore } from "../store/signalStore";
-import type { CoinSignal } from "../types";
+import type { CoinSignal, Decision, Direction, MtfResult } from "../types";
 
-const directionColor = (d: string) =>
-  d === "Long"
-    ? "text-long"
-    : d === "Short"
-      ? "text-short"
-      : "text-muted";
+const directionColor = (d: Direction) =>
+  d === "LONG" ? "text-long" : d === "SHORT" ? "text-short" : "text-muted";
 
-const mtfBadge = (m: string) => {
-  if (m === "Confirmed") return "bg-long/20 text-long";
-  if (m === "Failed") return "bg-short/20 text-short";
-  return "bg-slate-500/20 text-slate-300";
+const decisionBadge = (d: Decision) => {
+  switch (d) {
+    case "STRONG_LONG":
+      return "bg-long/30 text-long border border-long/40";
+    case "LONG":
+      return "bg-long/15 text-long border border-long/30";
+    case "STRONG_SHORT":
+      return "bg-short/30 text-short border border-short/40";
+    case "SHORT":
+      return "bg-short/15 text-short border border-short/30";
+    default:
+      return "bg-slate-700/40 text-slate-400 border border-slate-600/40";
+  }
 };
+
+const decisionLabel = (d: Decision) => {
+  switch (d) {
+    case "STRONG_LONG":
+      return "STRONG L";
+    case "STRONG_SHORT":
+      return "STRONG S";
+    case "LONG":
+      return "LONG";
+    case "SHORT":
+      return "SHORT";
+    default:
+      return "—";
+  }
+};
+
+const mtfBadge = (m: MtfResult) =>
+  m === "CONFIRMED"
+    ? "bg-long/20 text-long"
+    : m === "FAILED"
+      ? "bg-short/20 text-short"
+      : "bg-slate-500/20 text-slate-300";
 
 function ScoreBar({ value }: { value: number }) {
   const pct = Math.max(0, Math.min(100, value));
   const color =
-    pct >= 75 ? "bg-long" : pct >= 50 ? "bg-amber-400" : "bg-slate-500";
+    pct >= 85
+      ? "bg-long"
+      : pct >= 70
+        ? "bg-emerald-500/70"
+        : pct >= 50
+          ? "bg-amber-400"
+          : "bg-slate-500";
   return (
     <div className="flex items-center gap-2">
-      <div className="h-1.5 w-16 rounded-full bg-slate-700">
+      <div className="h-1.5 w-14 rounded-full bg-slate-700">
         <div
           className={`h-full rounded-full ${color}`}
           style={{ width: `${pct}%` }}
@@ -44,17 +77,29 @@ export function ScanSummary() {
     );
   }
 
+  if (scan.coins.length === 0) {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-sm text-muted">
+        <div className="text-amber-400">No coin signals this cycle.</div>
+        <div className="text-xs">
+          Pipeline halted before per-coin scoring. See top bar for reason.
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="overflow-y-auto">
       <table className="w-full text-sm">
-        <thead className="sticky top-0 bg-panel text-xs uppercase text-muted">
+        <thead className="sticky top-0 bg-panel text-[10px] uppercase tracking-wide text-muted">
           <tr>
-            <th className="px-3 py-2 text-left">#</th>
-            <th className="px-3 py-2 text-left">Coin</th>
-            <th className="px-3 py-2 text-left">Dir</th>
-            <th className="px-3 py-2 text-left">Score</th>
-            <th className="px-3 py-2 text-left">MTF</th>
-            <th className="px-3 py-2 text-left">Flags</th>
+            <th className="px-2 py-2 text-left">#</th>
+            <th className="px-2 py-2 text-left">Coin</th>
+            <th className="px-2 py-2 text-left">Decision</th>
+            <th className="px-2 py-2 text-left">Score</th>
+            <th className="px-2 py-2 text-left">MTF</th>
+            <th className="px-2 py-2 text-left">Conf</th>
+            <th className="px-2 py-2 text-left">Flags</th>
           </tr>
         </thead>
         <tbody>
@@ -68,25 +113,33 @@ export function ScanSummary() {
                   active ? "bg-accent/10" : ""
                 }`}
               >
-                <td className="px-3 py-2 font-mono text-muted">{c.rank}</td>
-                <td className="px-3 py-2 font-medium">{c.coin}</td>
-                <td
-                  className={`px-3 py-2 font-mono ${directionColor(c.direction)}`}
-                >
-                  {c.direction === "NoTrade" ? "—" : c.direction.toUpperCase()}
+                <td className="px-2 py-2 font-mono text-muted">{c.rank}</td>
+                <td className={`px-2 py-2 font-medium ${directionColor(c.direction)}`}>
+                  {c.coin}
                 </td>
-                <td className="px-3 py-2">
+                <td className="px-2 py-2">
+                  <span
+                    className={`rounded px-1.5 py-0.5 font-mono text-[10px] ${decisionBadge(c.decision)}`}
+                  >
+                    {decisionLabel(c.decision)}
+                  </span>
+                </td>
+                <td className="px-2 py-2">
                   <ScoreBar value={c.score.composite} />
                 </td>
-                <td className="px-3 py-2">
-                  <span
-                    className={`rounded px-1.5 py-0.5 text-xs ${mtfBadge(c.mtf)}`}
-                  >
+                <td className="px-2 py-2">
+                  <span className={`rounded px-1.5 py-0.5 text-[10px] ${mtfBadge(c.mtf)}`}>
                     {c.mtf}
                   </span>
                 </td>
-                <td className="px-3 py-2 font-mono text-xs text-muted">
-                  {c.flags.join(", ") || "—"}
+                <td className="px-2 py-2 font-mono text-xs">
+                  <span className={c.entry_allowed ? "text-long" : "text-muted"}>
+                    {c.confirmed_candles}/2
+                  </span>
+                </td>
+                <td className="px-2 py-2 font-mono text-[10px] text-muted truncate max-w-[140px]">
+                  {c.flags.length > 0 ? c.flags.slice(0, 2).join(", ") : "—"}
+                  {c.flags.length > 2 && ` +${c.flags.length - 2}`}
                 </td>
               </tr>
             );

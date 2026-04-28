@@ -1,16 +1,21 @@
 """
 QTNF Tool — FastAPI server + WebSocket hub.
 
-Boots:
-  1. Loads historical OHLCV for all 13 coins × 3 timeframes
-  2. Subscribes to combined Binance WebSocket (kline + forceOrder)
-  3. Polls funding (8h), OI (1m), L/S ratio (5m)
-  4. Pushes ScanResult JSON to all connected frontend clients
+Boot sequence:
+  1. Backfill historical OHLCV for all 13 coins + BTC × 3 timeframes
+     (Binance primary, Bybit fallback per Section 02)
+  2. Subscribe to combined Binance WebSocket (kline 5m/15m/1h + forceOrder)
+  3. Poll funding (8 h), OI (1 min), L/S ratio (5 min) — Bybit fallback
+  4. On every BTC 5 m candle close → run full pipeline → broadcast
+     ScanResult JSON to all connected frontend clients.
 """
 
 import asyncio
+import json
 import os
 from contextlib import asynccontextmanager
+from dataclasses import asdict
+from enum import Enum
 
 import httpx
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -28,32 +33,61 @@ from state import AppState
 
 state = AppState()
 
+ALL_SYMBOLS = ["BTCUSDT"] + SYMBOLS
+
+
+def _json_default(obj):
+    if isinstance(obj, Enum):
+        return obj.value
+    raise TypeError(f"Type {type(obj)} not serialisable")
+
+
+def to_jsonable(scan_dict: dict) -> dict:
+    """Round-trip through json with our default serialiser to coerce Enums."""
+    return json.loads(json.dumps(scan_dict, default=_json_default))
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    state.loop = asyncio.get_running_loop()
+
     async with httpx.AsyncClient(timeout=30.0) as client:
-        # 1. Load historical candles
-        print(f"[Init] Loading historical data for {len(SYMBOLS)} symbols × {len(TIMEFRAMES)} timeframes...")
-        for symbol in SYMBOLS + ["BTCUSDT"]:
+        # 1. Historical bootstrap
+        print(
+            f"[Init] Loading historical data for {len(ALL_SYMBOLS)} symbols "
+            f"× {len(TIMEFRAMES)} timeframes..."
+        )
+        ok = 0
+        for symbol in ALL_SYMBOLS:
             for tf in TIMEFRAMES:
                 try:
                     candles = await fetch_historical(client, symbol, tf, CANDLE_LIMIT)
-                    state.set_candles(symbol, tf, candles)
+                    if candles:
+                        state.set_candles(symbol, tf, candles)
+                        ok += 1
                 except Exception as e:
                     print(f"[Init] {symbol}/{tf}: {e}")
-        print("[Init] Historical data loaded")
+        print(f"[Init] Historical loaded: {ok}/{len(ALL_SYMBOLS)*len(TIMEFRAMES)} series")
 
-        # 2. Background tasks
+        # 2 + 3. Background tasks
         ws_task = asyncio.create_task(
             subscribe_all_streams(
-                SYMBOLS + ["BTCUSDT"],
-                state.on_candle_close,
-                state.on_liquidation,
+                ALL_SYMBOLS, state.on_candle_close, state.on_liquidation
             )
         )
-        funding_task = asyncio.create_task(poll_funding_rates(client, SYMBOLS, state))
-        oi_task = asyncio.create_task(poll_open_interest(client, SYMBOLS, state))
-        ls_task = asyncio.create_task(poll_ls_ratio(client, SYMBOLS, state))
+        funding_task = asyncio.create_task(
+            poll_funding_rates(client, ALL_SYMBOLS, state)
+        )
+        oi_task = asyncio.create_task(
+            poll_open_interest(client, ALL_SYMBOLS, state)
+        )
+        ls_task = asyncio.create_task(poll_ls_ratio(client, ALL_SYMBOLS, state))
+
+        # Run a first pipeline pass once historical data is in place
+        try:
+            state.trigger_pipeline()
+        except Exception as e:
+            print(f"[Init] Initial pipeline run skipped: {e}")
 
         try:
             yield
@@ -71,13 +105,25 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Connected frontend WebSocket clients
 connected_clients: list[WebSocket] = []
 
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "symbols": len(SYMBOLS), "clients": len(connected_clients)}
+    return {
+        "status": "ok",
+        "symbols": len(SYMBOLS),
+        "clients": len(connected_clients),
+        "has_scan": state.last_scan is not None,
+    }
+
+
+@app.get("/scan")
+async def latest_scan():
+    """Returns the latest ScanResult snapshot (or 204 if none)."""
+    if state.last_scan is None:
+        return {"status": "warming_up"}
+    return to_jsonable(asdict(state.last_scan))
 
 
 @app.websocket("/ws")
@@ -85,10 +131,20 @@ async def ws_endpoint(websocket: WebSocket):
     await websocket.accept()
     connected_clients.append(websocket)
     print(f"[WS-Client] Connected (total: {len(connected_clients)})")
+
+    # Push current snapshot immediately so the UI has data before next 5m close
+    if state.last_scan is not None:
+        try:
+            await websocket.send_json(to_jsonable(asdict(state.last_scan)))
+        except Exception:
+            pass
+
     try:
         while True:
             await websocket.receive_text()  # keep alive
     except WebSocketDisconnect:
+        pass
+    finally:
         if websocket in connected_clients:
             connected_clients.remove(websocket)
         print(f"[WS-Client] Disconnected (total: {len(connected_clients)})")
@@ -96,9 +152,10 @@ async def ws_endpoint(websocket: WebSocket):
 
 async def broadcast(scan_result_dict: dict):
     """Called by pipeline after each scan run."""
+    payload = to_jsonable(scan_result_dict)
     for client in connected_clients.copy():
         try:
-            await client.send_json(scan_result_dict)
+            await client.send_json(payload)
         except Exception:
             if client in connected_clients:
                 connected_clients.remove(client)

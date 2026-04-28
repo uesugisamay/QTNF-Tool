@@ -1,156 +1,367 @@
 """
-QTNF Tool — Full scoring pipeline orchestrator.
+QTNF Tool — Pipeline orchestrator (Section 01 — 8 sequential gates).
 
-Triggered on every BTC 5m candle close. Runs:
-  BTC event → Session → Correlation → Regime → Derivatives → Momentum → MTF → Score → Risk
-
-Returns ScanResult to be broadcast to all WebSocket clients.
-
-NOTE: Glue is in place. Module internals (btc_engine, correlation, regime, etc.)
-are placeholders to be filled from the next message.
+  GATE 1: BTC Event Engine     — no event = STOP all coins
+  GATE 2: Session Filter       — off-hours = STOP entire pipeline
+  GATE 3: Watchlist Scanner    — score all 13 coins
+  GATE 4: Correlation Engine   — breakdown per coin = SKIP
+  GATE 5: Regime Engine        — SIDEWAYS = STOP
+  GATE 6: MTF Confluence       — FAILED per coin = SKIP
+  GATE 7: Score Engine + Gate  — score < 70 = no entry
+  GATE 8: Risk of Ruin Gate    — RoR > 5% = STOP all new
+  → Risk Engine (sizing, ATR stops) for top picks
 """
 
-from collections import deque
 from datetime import datetime, timezone
 
+from btc_engine import detect_btc_event
 from constants import (
-    BTC_EVENT_EXPIRY_CANDLES,
-    NO_FUTURES_DATA,
-    ROLLING_CORRELATION_HISTORY,
+    ASIAN_MIN_CORR_SCORE,
+    DAILY_LOSS_LIMIT_PCT,
+    DEFAULT_TF,
+    ROR_WARNING_LIMIT,
+    SCORE_VALID,
     SYMBOLS,
     WATCHLIST,
 )
+from correlation import compute_correlation
+from derivatives import compute_derivatives_score
+from false_signal_filter import collect_false_signal_flags, is_blocking
+from momentum import compute_momentum_score
+from mtf import evaluate_mtf
 from qtnf_types import (
     CoinSignal,
+    Decision,
     Direction,
+    MtfResult,
     Regime,
+    RoRStatus,
     ScanResult,
+    Session,
 )
-from btc_engine import detect_btc_event
-from correlation import compute_correlation_score
 from regime import classify_regime
-from derivatives import compute_derivatives_score
-from momentum import compute_momentum_score
-from mtf import compute_mtf
-from score import compose_score
-from risk import compute_trade_levels
-from session import get_current_session
+from risk import build_trade_levels, compute_atr, compute_risk_of_ruin
+from score import (
+    classify_signal_type,
+    composite_score,
+    decide,
+    update_signal_confirmation,
+)
+from session import get_current_session, is_session_blocked
 
 
-# Per-coin rolling ρ history (last N correlation values)
-_rho_history: dict[str, deque] = {
-    s: deque(maxlen=ROLLING_CORRELATION_HISTORY) for s in SYMBOLS
-}
+TF_SECONDS = {"5m": 300, "15m": 900, "1h": 3600}
 
 
-def run_full_pipeline(state, trigger_symbol: str) -> ScanResult | None:
+def _fallback_scan(
+    state,
+    session: Session,
+    btc_event: bool,
+    btc_dir: str | None,
+    btc_mag: float | None,
+    btc_r_pct: float,
+    btc_theta: float,
+    btc_regime: Regime,
+    regime_candles: int,
+    reason: str,
+    coins: list[CoinSignal] | None = None,
+) -> ScanResult:
+    ror = compute_risk_of_ruin(trades_logged=len(state.trade_history))
+    return ScanResult(
+        timestamp_utc=datetime.now(timezone.utc).isoformat(),
+        timeframe=DEFAULT_TF,
+        btc_event=btc_event,
+        btc_direction=btc_dir,
+        btc_magnitude=btc_mag,
+        btc_return_pct=btc_r_pct,
+        btc_theta=btc_theta,
+        regime=btc_regime,
+        regime_candles=regime_candles,
+        session=session,
+        coins=coins or [],
+        top_pick=None,
+        daily_loss_pct=state.daily_loss_pct,
+        open_positions=state.open_positions,
+        ror=ror,
+        circuit_breaker=state.circuit_breaker,
+        circuit_breaker_reason=state.circuit_breaker_reason,
+        pipeline_stopped_reason=reason,
+    )
+
+
+def run_full_pipeline(state) -> ScanResult | None:
     """
-    Runs the full pipeline for ALL coins on every candle close.
-    Returns ScanResult with per-coin signals + top pick.
+    Master orchestrator. Triggered on BTC 5m candle close.
+    Returns a ScanResult (always — even if pipeline stops, we report why).
     """
-    btc_state = state.coins.get("BTCUSDT")
-    if not btc_state:
-        return None
+    now = datetime.now(timezone.utc)
 
-    btc_5m = list(btc_state.candles["5m"])
-    if len(btc_5m) < 2:
-        return None
+    # ── Reset circuit breaker at 00:00 UTC ───────────────────
+    if now.hour == 0 and now.minute < 5:
+        state.daily_loss_pct = 0.0
+        state.circuit_breaker = False
+        state.circuit_breaker_reason = ""
 
-    # 1. BTC event detection (only meaningful when BTC just closed)
-    if trigger_symbol == "BTCUSDT":
-        triggered, direction, magnitude = detect_btc_event(btc_5m)
-        if triggered:
-            state.btc_event_candles_remaining = BTC_EVENT_EXPIRY_CANDLES
-            state.btc_last_direction = direction
-            state.btc_last_magnitude = magnitude
-        elif state.btc_event_candles_remaining > 0:
-            state.btc_event_candles_remaining -= 1
-
-    btc_event_active = state.btc_event_candles_remaining > 0
-
-    # 2. Session
-    session = get_current_session()
-
-    # 3. Per-coin scoring
-    signals: list[CoinSignal] = []
-
-    for coin_name in WATCHLIST:
-        symbol = f"{coin_name}USDT"
-        coin = state.coins.get(symbol)
-        if not coin:
-            continue
-
-        c5 = list(coin.candles["5m"])
-        c15 = list(coin.candles["15m"])
-        c1h = list(coin.candles["1h"])
-
-        if len(c5) < 50:
-            continue
-
-        # Correlation vs BTC
-        corr_score = compute_correlation_score(btc_5m, c5, _rho_history[symbol])
-
-        # Regime
-        regime, regime_candles, regime_score = classify_regime(c5)
-
-        # Derivatives
-        has_futures = coin_name not in NO_FUTURES_DATA
-        derivs_score, derivs_flags = compute_derivatives_score(
-            coin.derivatives, coin.liq_buffer, has_futures
+    # Daily-loss circuit breaker
+    if state.daily_loss_pct <= -DAILY_LOSS_LIMIT_PCT:
+        state.circuit_breaker = True
+        state.circuit_breaker_reason = (
+            f"Daily loss {state.daily_loss_pct:.2f}% ≤ −{DAILY_LOSS_LIMIT_PCT}%"
         )
 
-        # Momentum
-        mom_score, direction, _mom_breakdown = compute_momentum_score(c5)
+    btc_candles = state.get_candles("BTCUSDT", "5m")
 
-        # MTF confluence
-        mtf_result, mtf_adj = compute_mtf(c5, c15, c1h, direction)
+    # ── GATE 1: BTC Event Engine (Section 03) ────────────────
+    triggered, btc_dir, btc_mag, btc_r_pct, btc_theta = detect_btc_event(
+        btc_candles, DEFAULT_TF
+    )
 
-        # Composite score
-        breakdown = compose_score(
-            correlation=corr_score,
-            regime=regime_score,
-            derivatives=derivs_score,
-            momentum=mom_score,
-            mtf_adjustment=mtf_adj,
+    # Always classify BTC regime so we can report it
+    regime, regime_candles, _, regime_detail = classify_regime(
+        btc_candles, regime_history=state.coins["BTCUSDT"].regime_history
+    )
+    state.decay_btc_event()
+
+    if triggered and btc_dir is not None and btc_mag is not None:
+        state.register_btc_event(btc_dir, btc_mag, btc_r_pct, btc_theta)
+
+    session = get_current_session(now)
+
+    # No live event AND no recent event memory → halt
+    if not triggered and state.btc_event_candles_remaining == 0:
+        return _fallback_scan(
+            state, session, False, None, None, btc_r_pct, btc_theta,
+            regime, regime_candles,
+            f"NO BTC EVENT (|r_BTC|={abs(btc_r_pct):.3f}% ≤ θ={btc_theta*100:.2f}%)",
         )
 
-        # Risk levels
-        levels = compute_trade_levels(c5, direction)
+    # Event direction we'll use (live event, or memory)
+    active_btc_dir = btc_dir if triggered else state.btc_last_direction
+    active_btc_mag = btc_mag if triggered else state.btc_last_magnitude
 
-        signals.append(
+    # ── GATE 2: Session Filter (Section 07) ──────────────────
+    if is_session_blocked(session):
+        return _fallback_scan(
+            state, session, True, active_btc_dir, active_btc_mag,
+            btc_r_pct, btc_theta, regime, regime_candles,
+            f"SESSION_BLOCKED ({session.value})",
+        )
+
+    # Circuit breaker active → no new entries
+    if state.circuit_breaker:
+        return _fallback_scan(
+            state, session, True, active_btc_dir, active_btc_mag,
+            btc_r_pct, btc_theta, regime, regime_candles,
+            f"CIRCUIT_BREAKER_ACTIVE ({state.circuit_breaker_reason})",
+        )
+
+    # ── GATE 5: Regime (BTC-level) — SIDEWAYS = STOP ─────────
+    if regime == Regime.Sideways:
+        return _fallback_scan(
+            state, session, True, active_btc_dir, active_btc_mag,
+            btc_r_pct, btc_theta, regime, regime_candles,
+            "REGIME_SIDEWAYS (no trades during sideways markets)",
+        )
+
+    # ── GATE 8 (early): Risk-of-Ruin sanity check ────────────
+    ror = compute_risk_of_ruin(trades_logged=len(state.trade_history))
+    if ror.status == RoRStatus.Critical:
+        return _fallback_scan(
+            state, session, True, active_btc_dir, active_btc_mag,
+            btc_r_pct, btc_theta, regime, regime_candles,
+            f"RISK_OF_RUIN_CRITICAL ({ror.ror_pct:.2f}%)",
+        )
+
+    # ── GATE 3 + 4 + 6 + 7: per-coin scoring ─────────────────
+    primary_dir = (
+        Direction.Long if active_btc_dir == "UP" else Direction.Short
+    )
+
+    coin_signals: list[CoinSignal] = []
+    for coin in WATCHLIST:
+        symbol = f"{coin}USDT"
+        cs = state.coins[symbol]
+        candles_5m = state.get_candles(symbol, "5m")
+        candles_15m = state.get_candles(symbol, "15m")
+        candles_1h = state.get_candles(symbol, "1h")
+
+        # Insufficient data → register an empty/skip signal so UI shows it
+        if len(candles_5m) < 60:
+            sig = CoinSignal(
+                coin=coin,
+                score=composite_score(0, 0, 0, 0, 0),
+                direction=Direction.NoTrade,
+                decision=Decision.NoTrade,
+                mtf=MtfResult.Weak,
+                flags=["INSUFFICIENT_DATA"],
+                reason="Building history… need 60+ 5m candles.",
+            )
+            coin_signals.append(sig)
+            continue
+
+        # Correlation (Sections 04/05)
+        corr_score, corr_flags, corr_detail = compute_correlation(
+            btc_candles, candles_5m, cs.rho_history
+        )
+
+        # Per-coin regime (we use BTC's regime for the coin, but score
+        # also uses its own regime confirmation for added bonus)
+        regime_coin, regime_coin_candles, regime_coin_score, regime_coin_detail = (
+            classify_regime(candles_5m, regime_history=cs.regime_history)
+        )
+
+        # Derivatives (Section 08)
+        deriv_score, deriv_flags, deriv_detail = compute_derivatives_score(
+            coin, primary_dir, cs.derivatives
+        )
+
+        # Momentum (Section 09)
+        mom_score, mom_detail = compute_momentum_score(candles_5m, primary_dir)
+
+        # MTF Confluence (Section 10)
+        mtf_result, mtf_adj, mtf_flags, mtf_detail = evaluate_mtf(
+            primary_dir,
+            primary_score=0.0,  # filled later for display
+            candles_15m=candles_15m,
+            candles_1h=candles_1h,
+        )
+
+        # False Signal Filter (Section 13) — uses BTC regime for coherence
+        fs_flags = collect_false_signal_flags(
+            coin=coin,
+            session=session,
+            regime=regime,                # BTC-level regime (Section 06 gate)
+            mtf_result=mtf_result,
+            correlation_flags=corr_flags,
+            candles=candles_5m,
+            tf_seconds=TF_SECONDS["5m"],
+        )
+
+        # Combine all flags, dedupe preserving order
+        all_flags = list(
+            dict.fromkeys(corr_flags + deriv_flags + mtf_flags + fs_flags)
+        )
+
+        # Composite score (Section 11) — note: regime score uses BTC-level
+        # regime score (the dominant gate), with bonus from coin's confirmation.
+        regime_score_final = max(regime_coin_score, 0.0)
+        score = composite_score(
+            corr_score, regime_score_final, deriv_score, mom_score, mtf_adj
+        )
+        mtf_detail.primary_score = score.composite
+
+        # Determine direction & decision
+        # Asian session requires Corr Score > 75
+        eff_dir = primary_dir
+        if (
+            session == Session.Asian
+            and corr_score < ASIAN_MIN_CORR_SCORE
+        ):
+            eff_dir = Direction.NoTrade
+            all_flags.append("ASIAN_LOW_CORR")
+
+        # Blocking flags → NoTrade
+        if any(is_blocking(f) for f in all_flags):
+            eff_dir = Direction.NoTrade
+
+        decision = decide(score.composite, eff_dir)
+
+        # Signal confirmation (Section 11)
+        new_confirmed, entry_allowed = update_signal_confirmation(
+            cs.last_direction, eff_dir, score.composite, cs.signal_confirmed_for
+        )
+        cs.last_direction = eff_dir
+        cs.signal_confirmed_for = new_confirmed
+
+        # Signal type (Section 12)
+        sig_type = classify_signal_type(
+            direction=eff_dir,
+            btc_direction=active_btc_dir,
+            regime=regime,
+            funding_rate=cs.derivatives.funding_rate,
+            long_short_ratio=cs.derivatives.long_short_ratio,
+            oi_change=cs.derivatives.oi_change,
+            liq_spike=cs.derivatives.liq_spike,
+            correlation_score=corr_score,
+            composite=score.composite,
+        )
+
+        # Trade levels (Section 15)
+        atr = compute_atr(candles_5m)
+        levels = None
+        if (
+            decision != Decision.NoTrade
+            and entry_allowed
+            and not state.circuit_breaker
+        ):
+            entry_price = candles_5m[-1].close
+            levels = build_trade_levels(entry_price, eff_dir, atr, regime)
+            if levels is None:
+                all_flags.append("MIN_RR_NOT_MET")
+
+        # Reason text (3 lines max — Section 00B)
+        reason_parts = [
+            f"Composite {score.composite:.1f}/100 "
+            f"(corr {corr_score:.0f}, reg {regime_score_final:.0f}, "
+            f"der {deriv_score:.0f}, mom {mom_score:.0f}, mtf {mtf_adj:+.0f}).",
+            f"MTF {mtf_result.value}; ρ={corr_detail.rho:.2f}, "
+            f"S={corr_detail.stability:.2f}, lag={corr_detail.lag}.",
+            f"Confirmed {new_confirmed} candle(s); entry "
+            f"{'ALLOWED' if entry_allowed else 'pending'}.",
+        ]
+
+        coin_signals.append(
             CoinSignal(
-                coin=coin_name,
-                score=breakdown,
-                direction=direction,
+                coin=coin,
+                score=score,
+                direction=eff_dir,
+                decision=decision,
                 mtf=mtf_result,
-                flags=derivs_flags,
+                flags=all_flags,
+                signal_type=sig_type,
                 trade_levels=levels,
+                confirmed_candles=new_confirmed,
+                entry_allowed=entry_allowed,
+                correlation_detail=corr_detail,
+                regime_detail=regime_coin_detail,
+                derivatives_detail=deriv_detail,
+                momentum_detail=mom_detail,
+                mtf_detail=mtf_detail,
+                reason=" ".join(reason_parts),
             )
         )
 
-    # 4. Rank by composite score
-    signals.sort(key=lambda s: s.score.composite, reverse=True)
-    for i, sig in enumerate(signals):
-        sig.rank = i + 1
+    # Rank by composite (descending)
+    coin_signals.sort(key=lambda s: s.score.composite, reverse=True)
+    for i, s in enumerate(coin_signals, start=1):
+        s.rank = i
 
-    top_pick = signals[0] if signals else None
-
-    # 5. Build scan result
-    btc_regime, btc_regime_candles, _ = classify_regime(btc_5m)
+    # Top pick: highest score with valid decision (≥70 + entry_allowed)
+    top_pick = next(
+        (
+            s for s in coin_signals
+            if s.decision != Decision.NoTrade and s.entry_allowed
+        ),
+        None,
+    )
 
     return ScanResult(
-        timestamp_utc=datetime.now(timezone.utc).isoformat(),
-        timeframe="5m",
-        btc_event=btc_event_active,
-        btc_direction=state.btc_last_direction if btc_event_active else None,
-        btc_magnitude=state.btc_last_magnitude if btc_event_active else None,
-        regime=btc_regime,
-        regime_candles=btc_regime_candles,
+        timestamp_utc=now.isoformat(),
+        timeframe=DEFAULT_TF,
+        btc_event=triggered or state.btc_event_candles_remaining > 0,
+        btc_direction=active_btc_dir,
+        btc_magnitude=active_btc_mag,
+        btc_return_pct=btc_r_pct,
+        btc_theta=btc_theta,
+        regime=regime,
+        regime_candles=regime_candles,
         session=session,
-        coins=signals,
+        coins=coin_signals,
         top_pick=top_pick,
         daily_loss_pct=state.daily_loss_pct,
         open_positions=state.open_positions,
-        ror_pct=0.0,  # TODO: from spec
-        circuit_breaker=False,  # TODO: from spec
+        ror=ror,
+        circuit_breaker=state.circuit_breaker,
+        circuit_breaker_reason=state.circuit_breaker_reason,
+        pipeline_stopped_reason="",
     )

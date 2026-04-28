@@ -2,67 +2,94 @@
 
 ## Overview
 
-Full-stack real-time crypto signal scanner for 13 perpetual futures coins on Binance.
-Backend ingests Binance public REST + WebSocket streams, runs a multi-module scoring
-pipeline on every 5m candle close, and pushes results to React clients via WebSocket.
+Institute-grade BTC-driven altcoin signal scanner for 13 perpetual futures coins
+(ETH, XRP, DOGE, BNB, SOL, WBT, ADA, BCH, LINK, AVAX, LTC, OKB, TON).
+The Python FastAPI backend ingests public exchange REST + WebSocket streams,
+runs an 8-gate signal pipeline on every 5m BTC candle close, and pushes
+ScanResult snapshots to React clients via WebSocket.
 
 Spec: see `attached_assets/Pasted--QTNF-TOOL-COMPLETE-REPLIT-SPECIFICATION-Full-Stack-Rea_1777366426320.txt`.
 
-## Folder Structure (per spec)
+## Folder Structure (per spec — at repo root, NOT artifacts)
 
 ```
 qtnf-tool/
-├── backend/                  ← Python (FastAPI)
+├── backend/                    Python FastAPI
 │   ├── requirements.txt
-│   ├── main.py               ← FastAPI server, WebSocket hub
-│   ├── btc_engine.py         ← BTC event detection [TODO core logic]
-│   ├── correlation.py        ← Pearson correlation, lag, stability [TODO]
-│   ├── regime.py             ← Regime classification [TODO]
-│   ├── derivatives.py        ← Funding, OI, L/S ratio scoring [TODO]
-│   ├── momentum.py           ← VWAP, RSI, MACD, swing structure [TODO]
-│   ├── mtf.py                ← Multi-timeframe confluence [TODO]
-│   ├── score.py              ← Composite score engine [TODO]
-│   ├── risk.py               ← ATR stops, position sizing [TODO]
-│   ├── session.py            ← Session filter (UTC hour-based) ✅
-│   ├── data_feed.py          ← Binance REST + WebSocket fetcher ✅
-│   ├── state.py              ← Shared app state (threading.Lock) ✅
-│   ├── pipeline.py           ← Pipeline orchestrator (glue) ✅
-│   ├── qtnf_types.py         ← All dataclasses/enums ✅
-│   └── constants.py          ← Watchlist, thresholds ✅
-└── frontend/                 ← React + TypeScript + Vite
+│   ├── main.py                 FastAPI app, /scan REST, /ws WebSocket hub, Enum-aware JSON
+│   ├── pipeline.py             8-gate orchestrator (BTC event → ρ → regime → derivs → mom → MTF → score → risk)
+│   ├── btc_engine.py           BTC return + θ_TF threshold detection
+│   ├── correlation.py          Spearman ρ, lag, stability, breakdown flag
+│   ├── regime.py               ADX/BB-width/Z-volume regime classifier
+│   ├── derivatives.py          Funding / OI Δ / L-S ratio / liq-spike scoring
+│   ├── momentum.py             RSI / MACD / VWAP-diff / OBV-slope
+│   ├── mtf.py                  5m-primary + 15m/1h confluence (+5 / 0 / -10)
+│   ├── score.py                Composite (0.35 ρ + 0.30 reg + 0.25 deriv + 0.10 mom) + MTF + thresholds
+│   ├── risk.py                 ATR stops, TP1/TP2, trailing, RoR (fair-odds-equivalent W')
+│   ├── false_signal_filter.py  Section 13 spike / spread / liquidation rejects
+│   ├── session.py              UTC session classifier (Asian, London, NY-LDN cross, NY, OffHours)
+│   ├── data_feed.py            Triple fallback feed: Binance → Bybit → OKX (+ WS subscriptions)
+│   ├── state.py                CoinState w/ ρ-history, regime-history, signal-confirmation tracking
+│   ├── qtnf_types.py           All dataclasses + str-Enum subclasses (renamed from `types.py`)
+│   └── constants.py            13-coin watchlist, θ_TF map, weights, RoR defaults
+└── frontend/                   React 18 + TS + Vite 5
     ├── package.json
     └── src/
         ├── App.tsx
         ├── components/
-        │   ├── ScanSummary.tsx
-        │   ├── SignalDetail.tsx
-        │   ├── ScoreBreakdown.tsx
-        │   ├── PriceChart.tsx
-        │   ├── RiskPanel.tsx
-        │   ├── RegimeBar.tsx
-        │   └── TradeJournal.tsx
+        │   ├── RegimeBar.tsx          BTC event/dir, regime badge, session, RoR pill, halt-reason banner
+        │   ├── ScanSummary.tsx        Per-coin grid: Decision badge, score, confirmed candles, signal type
+        │   ├── SignalDetail.tsx       Right-pane detail wrapper
+        │   ├── ScoreBreakdown.tsx     Weighted contributions table
+        │   ├── SubScoreDetails.tsx    Correlation / Regime / Derivatives / Momentum / MTF panels
+        │   └── RiskPanel.tsx          Entry/SL/TP1/TP2/trail, RoR, false-signal flags
         ├── hooks/useWebSocket.ts
-        └── store/signalStore.ts
+        ├── store/signalStore.ts       Zustand store, latest ScanResult + selected coin
+        └── types.ts                   ScanResult mirror of backend qtnf_types (UPPERCASE enums)
 ```
-
-> Note: `types.py` was renamed to `qtnf_types.py` to avoid shadowing Python's built-in `types` stdlib module.
 
 ## Stack
 
-- **Backend**: Python 3.11, FastAPI 0.111, uvicorn, websockets, httpx, numpy, pandas, ta, scipy
-- **Frontend**: React 18 + TypeScript + Vite 5, Zustand, lightweight-charts, recharts, Tailwind, lucide-react
-- **Data source**: Binance Public Futures API (REST + WebSocket combined stream) — no auth keys
+- **Backend**: Python 3.11, FastAPI, uvicorn, websockets, httpx, numpy, pandas, scipy, ta
+- **Frontend**: React 18 + TypeScript + Vite 5, Zustand, Tailwind, lucide-react
+- **Data source**: Public futures REST + WebSocket — no API keys
+  - Primary: Binance · Fallback 1: Bybit · Fallback 2: OKX
+  - In this region Binance & Bybit return HTTP 451/403, so OKX serves OHLCV (39/42 series; WBT not on OKX)
+  - WebSocket stream connects to Binance (56 streams: 5m+15m+1h klines + forceOrder for 14 symbols)
 
 ## Workflows
 
-- `Backend` → `cd backend && python main.py` (port 8000, console)
-- `Frontend` → `cd frontend && PORT=5000 BACKEND_PORT=8000 npm run dev` (port 5000, webview)
+- `Backend` → `cd backend && python main.py` (FastAPI on :8000, console)
+- `Frontend` → `cd frontend && PORT=5000 BACKEND_PORT=8000 npm run dev` (Vite on :5000, webview)
+- Vite proxies `/ws` and `/health` to backend:8000.
+- Existing artifacts (`api-server`, `mockup-sandbox`) are unused — spec required folder layout above.
 
-Vite dev server proxies `/ws` and `/health` to the backend.
+## Pipeline gates (in order)
+
+1. BTC event — |r_BTC| ≥ θ_TF (5m θ = 0.30%)
+2. Correlation — ρ ≥ 0.55, stability ≥ 0.7, lag ≤ 2, no breakdown
+3. Regime — TRENDING (ADX ≥ 25, expanding BB, z-vol ≥ 1)
+4. Derivatives — funding/OI/L-S/liq composite ≥ 60
+5. Momentum — RSI / MACD / VWAP / OBV alignment with BTC direction
+6. MTF — 15m + 1h confluence
+7. Score — composite ≥ 70 (valid), ≥ 85 (strong)
+8. Risk + false-signal filter — RoR status, ATR stops, spread/liq/spike rejects
+
+Pipeline halts at any failed gate; halt reason is surfaced in the top bar.
+Session filter blocks entries during NY-LDN cross (13–14 UTC) and OffHours (22–24 UTC).
+
+## RoR note
+
+Spec's literal RoR formula assumes symmetric bets; with default 1.5R win / 1R loss it
+returns 100% CRITICAL even at break-even. We use the standard fair-odds-equivalent
+adjustment (W' = W / (1 + b·(W − 1))) so the published "size×0.5 until 50 trades"
+intent matches a WARNING band (~1.66% with the spec defaults).
 
 ## Status
 
-- ✅ Backend boots, loads historical klines (where reachable), connects Binance WebSocket combined stream (28 streams).
-- ✅ Frontend connects to `/ws`, displays regime bar, scan summary, signal detail panels.
-- ⏳ Core scoring/calculation modules are placeholders — to be filled from the next user message.
-- ⚠️ Some Binance REST endpoints may return HTTP 451 from this server region (Binance geo-restriction). WebSocket streams work normally.
+- ✅ Backend boots, loads OKX historical klines, connects Binance WS (56 streams)
+- ✅ All 8 calc modules implemented + integrated through `pipeline.py`
+- ✅ /scan returns full ScanResult with rich sub-detail dataclasses
+- ✅ Frontend renders top bar, scan grid, score breakdown, sub-score detail panels, risk panel
+- ✅ WebSocket hub broadcasts each scan to all connected clients
+- ⚠️ Geo-blocked: Binance/Bybit REST 451/403 in this region — OKX fallback in use, WBT has no OKX OHLCV
