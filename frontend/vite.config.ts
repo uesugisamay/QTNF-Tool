@@ -10,6 +10,7 @@ export default defineConfig({
     host: "0.0.0.0",
     port: PORT,
     allowedHosts: true,
+    hmr: false,
     proxy: {
       "/ws": {
         target: `ws://localhost:${BACKEND_PORT}`,
@@ -17,6 +18,10 @@ export default defineConfig({
         changeOrigin: true,
       },
       "/health": {
+        target: `http://localhost:${BACKEND_PORT}`,
+        changeOrigin: true,
+      },
+      "/scan": {
         target: `http://localhost:${BACKEND_PORT}`,
         changeOrigin: true,
       },

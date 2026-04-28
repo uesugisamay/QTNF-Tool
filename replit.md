@@ -59,10 +59,24 @@ qtnf-tool/
 
 ## Workflows
 
-- `Backend` → `cd backend && python main.py` (FastAPI on :8000, console)
+- `Backend` → `cd backend && python main.py` (FastAPI on :8000 → externalPort 80, console)
 - `Frontend` → `cd frontend && PORT=5000 BACKEND_PORT=8000 npm run dev` (Vite on :5000, webview)
-- Vite proxies `/ws` and `/health` to backend:8000.
+- Vite proxies `/ws`, `/health`, `/scan` to backend:8000 (used when accessing Vite directly).
 - The pnpm template's leftover stub artifacts (`api-server`, `mockup-sandbox`) were removed in Apr 2026 — QTNF lives at the repo root, not under `artifacts/`.
+
+## Service routing (front door = Backend on externalPort 80)
+
+The Replit dev URL `https://<id>.janeway.replit.dev/` (port 80 implicit) routes
+to localPort 8000 = Backend. So FastAPI is the single entry point:
+
+- `/health`, `/scan`, `/ws` → handled by FastAPI directly
+- everything else (`/`, `/src/*`, `/@vite/*`, `/vite.svg`, …) → reverse-proxied
+  by FastAPI to Vite at `http://127.0.0.1:5000`
+
+This avoids the `:5000` in the URL, which mobile networks often block (DNS
+"server IP not found"). Vite HMR is disabled (`server.hmr=false`) since the
+proxy doesn't forward HMR's WebSocket upgrade — reload the page manually after
+frontend changes.
 
 ## Pipeline gates (in order)
 

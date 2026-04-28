@@ -18,8 +18,10 @@ from dataclasses import asdict
 from enum import Enum
 
 import httpx
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
+from starlette.background import BackgroundTask
 
 from constants import CANDLE_LIMIT, SYMBOLS, TIMEFRAMES
 from data_feed import (
@@ -177,6 +179,67 @@ async def broadcast(scan_result_dict: dict):
         except Exception:
             if client in connected_clients:
                 connected_clients.remove(client)
+
+
+# ---------------------------------------------------------------------------
+# Reverse-proxy to Vite dev server (so the user's preview at externalPort 80
+# serves the UI without needing :5000 in the URL).
+# ---------------------------------------------------------------------------
+FRONTEND_PORT = int(os.environ.get("FRONTEND_PORT", 5000))
+FRONTEND_BASE = f"http://127.0.0.1:{FRONTEND_PORT}"
+_proxy_client: httpx.AsyncClient | None = None
+
+
+def _get_proxy_client() -> httpx.AsyncClient:
+    global _proxy_client
+    if _proxy_client is None:
+        _proxy_client = httpx.AsyncClient(timeout=30.0, follow_redirects=False)
+    return _proxy_client
+
+
+@app.api_route(
+    "/{full_path:path}",
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+)
+async def proxy_to_vite(full_path: str, request: Request):
+    client = _get_proxy_client()
+    url = f"{FRONTEND_BASE}/{full_path}"
+    if request.url.query:
+        url = f"{url}?{request.url.query}"
+
+    headers = {
+        k: v
+        for k, v in request.headers.items()
+        if k.lower() not in ("host", "content-length")
+    }
+    body = await request.body()
+
+    try:
+        upstream = await client.request(
+            request.method,
+            url,
+            headers=headers,
+            content=body,
+        )
+    except httpx.ConnectError:
+        return Response(
+            content=b"<h1>Frontend dev server unavailable</h1>"
+            b"<p>Vite (port 5000) is not responding. Is the Frontend workflow running?</p>",
+            status_code=502,
+            media_type="text/html",
+        )
+
+    response_headers = {
+        k: v
+        for k, v in upstream.headers.items()
+        if k.lower()
+        not in ("content-encoding", "content-length", "transfer-encoding", "connection")
+    }
+    return Response(
+        content=upstream.content,
+        status_code=upstream.status_code,
+        headers=response_headers,
+    )
 
 
 if __name__ == "__main__":
