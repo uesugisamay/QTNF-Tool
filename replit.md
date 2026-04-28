@@ -62,7 +62,7 @@ qtnf-tool/
 - `Backend` → `cd backend && python main.py` (FastAPI on :8000, console)
 - `Frontend` → `cd frontend && PORT=5000 BACKEND_PORT=8000 npm run dev` (Vite on :5000, webview)
 - Vite proxies `/ws` and `/health` to backend:8000.
-- Existing artifacts (`api-server`, `mockup-sandbox`) are unused — spec required folder layout above.
+- The pnpm template's leftover stub artifacts (`api-server`, `mockup-sandbox`) were removed in Apr 2026 — QTNF lives at the repo root, not under `artifacts/`.
 
 ## Pipeline gates (in order)
 
