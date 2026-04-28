@@ -1,0 +1,24 @@
+"""
+QTNF Tool — Constants
+Watchlist, timeframes, thresholds.
+"""
+
+WATCHLIST = [
+    "ETH", "XRP", "DOGE", "BNB", "SOL",
+    "WBT", "ADA", "BCH", "LINK", "AVAX",
+    "LTC", "OKB", "TON",
+]
+
+NO_FUTURES_DATA = {"WBT", "OKB"}
+WIDE_SPREAD_COINS = {"TON", "LTC"}
+
+SYMBOLS = [f"{c}USDT" for c in WATCHLIST]
+
+TIMEFRAMES = ["5m", "15m", "1h"]
+CANDLE_LIMIT = 200
+
+BTC_EVENT_EXPIRY_CANDLES = 3
+LIQ_BUFFER_SIZE = 20
+ROLLING_CORRELATION_WINDOW = 50
+ROLLING_CORRELATION_HISTORY = 20
+SWING_LOOKBACK = 100
