@@ -93,3 +93,13 @@ intent matches a WARNING band (~1.66% with the spec defaults).
 - ✅ Frontend renders top bar, scan grid, score breakdown, sub-score detail panels, risk panel
 - ✅ WebSocket hub broadcasts each scan to all connected clients
 - ⚠️ Geo-blocked: Binance/Bybit REST 451/403 in this region — OKX fallback in use, WBT has no OKX OHLCV
+
+## Live mode (Apr 2026)
+
+UI shows continuous live data — not just on BTC events.
+
+- `data_feed.poll_live_prices` polls Binance→Bybit→OKX→CoinGecko→CoinCap every ~4s and stores `live_prices`, 24h change, source in `AppState`.
+- `pipeline._scan_with_observation` builds an "observation" ScanResult with all 13 coins (decision=NO_TRADE, flag `OBSERVATION`) whenever no BTC event/gate fires — so the table is always populated.
+- `main.py` runs a `periodic_scan` task every 5s that mirrors `data_feed.get_active_sources()` into `state.feed_status` then calls `state.trigger_pipeline()` — broadcasts to WS clients.
+- `ScanResult` carries `last_update_ms` + `feed_status`; each `CoinSignal` carries `last_price`, `price_change_24h_pct`, `price_source`.
+- Frontend: `ScanSummary` has Price + 24h columns; `RegimeBar` shows "ws/ticker" sources, "upd Ns ago" age, and a slate "Live observation" banner (vs amber "Pipeline halted") when in observation mode.

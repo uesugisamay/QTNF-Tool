@@ -64,6 +64,21 @@ class AppState:
         # asyncio loop reference (set in main on startup)
         self.loop: Optional[asyncio.AbstractEventLoop] = None
 
+        # ── Live ticker overlay ──────────────────────────────
+        # Keyed by coin symbol w/o USDT (e.g. "ETH", "BTC")
+        self.live_prices: dict[str, float] = {}
+        self.live_price_change_24h: dict[str, float] = {}
+        self.live_price_source: dict[str, str] = {}
+        # Per-feed health status surfaced to UI
+        self.feed_status: dict[str, str] = {
+            "klines": "—",
+            "funding": "—",
+            "oi": "—",
+            "ls": "—",
+            "ws": "—",
+            "ticker": "—",
+        }
+
     # ── candles ──────────────────────────────────────────
     def set_candles(self, symbol: str, tf: str, candles: list[Candle]):
         with self._lock:
@@ -105,6 +120,31 @@ class AppState:
                     size_usd / avg if avg > 0 else 0.0
                 )
 
+    # ── live ticker prices ──────────────────────────────
+    def update_live_price(
+        self, coin: str, price: float, change_24h_pct: float, source: str
+    ):
+        with self._lock:
+            self.live_prices[coin] = price
+            self.live_price_change_24h[coin] = change_24h_pct
+            self.live_price_source[coin] = source
+
+    def get_live_price(self, coin: str) -> tuple[float, float, str]:
+        with self._lock:
+            return (
+                self.live_prices.get(coin, 0.0),
+                self.live_price_change_24h.get(coin, 0.0),
+                self.live_price_source.get(coin, ""),
+            )
+
+    def set_feed_status(self, feed: str, source: str):
+        with self._lock:
+            self.feed_status[feed] = source
+
+    def get_feed_status(self) -> dict:
+        with self._lock:
+            return dict(self.feed_status)
+
     # ── BTC event tracking ──────────────────────────────
     def register_btc_event(
         self, direction: str, magnitude: float, r_pct: float, theta: float
@@ -129,7 +169,14 @@ class AppState:
     async def on_candle_close(self, symbol: str, tf: str, candle: Candle):
         """WS handler: every confirmed candle close."""
         self.push_candle(symbol, tf, candle)
-        # Pipeline triggers ONLY on BTC 5m close
+        # Also surface the close as a live price snapshot
+        coin = symbol[:-4] if symbol.endswith("USDT") else symbol
+        self.update_live_price(
+            coin, float(candle.close),
+            self.live_price_change_24h.get(coin, 0.0),
+            self.live_price_source.get(coin, "binance_ws"),
+        )
+        # Pipeline triggers on BTC 5m close (in addition to periodic scan)
         if symbol == "BTCUSDT" and tf == "5m":
             self.trigger_pipeline()
 

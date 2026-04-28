@@ -1,4 +1,5 @@
-import { Activity, Clock, Zap, AlertTriangle } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Activity, Clock, Zap, AlertTriangle, Radio } from "lucide-react";
 import { useSignalStore } from "../store/signalStore";
 
 const regimeColors: Record<string, string> = {
@@ -22,9 +23,28 @@ const rorColor: Record<string, string> = {
   CRITICAL: "text-short",
 };
 
+function useTickingClock() {
+  const [, set] = useState(0);
+  useEffect(() => {
+    const id = setInterval(() => set((n) => n + 1), 1000);
+    return () => clearInterval(id);
+  }, []);
+}
+
+function ageLabel(ts: number): string {
+  if (!ts) return "—";
+  const sec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (sec < 60) return `${sec}s ago`;
+  const m = Math.floor(sec / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  return `${h}h ago`;
+}
+
 export function RegimeBar() {
   const scan = useSignalStore((s) => s.scan);
   const connected = useSignalStore((s) => s.connected);
+  useTickingClock();
 
   if (!scan) {
     return (
@@ -33,6 +53,13 @@ export function RegimeBar() {
       </div>
     );
   }
+
+  const isObservation = (scan.pipeline_stopped_reason || "").startsWith(
+    "OBSERVATION",
+  );
+  const isHalted = !!scan.pipeline_stopped_reason && !isObservation;
+  const tickerSrc = scan.feed_status?.ticker ?? "—";
+  const wsSrc = scan.feed_status?.ws ?? "—";
 
   const regimeClass =
     regimeColors[scan.regime] ?? "text-slate-400 bg-slate-500/10";
@@ -83,6 +110,15 @@ export function RegimeBar() {
 
         <div className="ml-auto flex items-center gap-3 text-muted">
           <div className="flex items-center gap-1">
+            <Radio className="h-3 w-3" />
+            <span className="font-mono text-[10px]">
+              ws:{wsSrc} · ticker:{tickerSrc}
+            </span>
+          </div>
+          <span className="font-mono text-[10px]">
+            upd {ageLabel(scan.last_update_ms)}
+          </span>
+          <div className="flex items-center gap-1">
             <Activity className="h-3 w-3" />
             <span className={rorColor[scan.ror.status] ?? "text-muted"}>
               RoR {scan.ror.ror_pct.toFixed(2)}% · {scan.ror.status}
@@ -104,7 +140,13 @@ export function RegimeBar() {
         </div>
       </div>
 
-      {scan.pipeline_stopped_reason && (
+      {isObservation && (
+        <div className="flex items-center gap-2 border-t border-border bg-slate-500/5 px-4 py-1.5 text-xs text-slate-300">
+          <Radio className="h-3 w-3" />
+          <span>Live observation — showing real-time prices &amp; scores. {scan.pipeline_stopped_reason}</span>
+        </div>
+      )}
+      {isHalted && (
         <div className="flex items-center gap-2 border-t border-border bg-amber-500/5 px-4 py-1.5 text-xs text-amber-300">
           <AlertTriangle className="h-3 w-3" />
           <span>Pipeline halted: {scan.pipeline_stopped_reason}</span>

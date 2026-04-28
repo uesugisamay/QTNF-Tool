@@ -191,6 +191,10 @@ class CoinSignal:
     momentum_detail: MomentumDetail = field(default_factory=MomentumDetail)
     mtf_detail: MtfDetail = field(default_factory=MtfDetail)
     reason: str = ""
+    # ── Live ticker overlay (refreshed every few seconds) ────────
+    last_price: float = 0.0
+    price_change_24h_pct: float = 0.0
+    price_source: str = ""  # "binance" | "bybit" | "okx" | "coingecko" | "coincap"
 
 
 @dataclass
@@ -213,6 +217,8 @@ class ScanResult:
     circuit_breaker: bool
     circuit_breaker_reason: str = ""
     pipeline_stopped_reason: str = ""
+    last_update_ms: int = 0
+    feed_status: dict = field(default_factory=dict)  # {klines: "okx", funding: "okx", ws: "binance", ticker: "coingecko"}
 
     def to_dict(self) -> dict:
         return asdict(self)

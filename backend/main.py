@@ -24,7 +24,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from constants import CANDLE_LIMIT, SYMBOLS, TIMEFRAMES
 from data_feed import (
     fetch_historical,
+    get_active_sources,
     poll_funding_rates,
+    poll_live_prices,
     poll_ls_ratio,
     poll_open_interest,
     subscribe_all_streams,
@@ -82,6 +84,22 @@ async def lifespan(app: FastAPI):
             poll_open_interest(client, ALL_SYMBOLS, state)
         )
         ls_task = asyncio.create_task(poll_ls_ratio(client, ALL_SYMBOLS, state))
+        ticker_task = asyncio.create_task(
+            poll_live_prices(client, ALL_SYMBOLS, state, interval_s=4.0)
+        )
+
+        # Periodic pipeline scan — keeps the UI fed with live data
+        async def periodic_scan():
+            while True:
+                try:
+                    for feed, src in get_active_sources().items():
+                        state.set_feed_status(feed, src)
+                    state.trigger_pipeline()
+                except Exception as e:
+                    print(f"[PeriodicScan] {e}")
+                await asyncio.sleep(5)
+
+        scan_task = asyncio.create_task(periodic_scan())
 
         # Run a first pipeline pass once historical data is in place
         try:
@@ -92,7 +110,7 @@ async def lifespan(app: FastAPI):
         try:
             yield
         finally:
-            for t in (ws_task, funding_task, oi_task, ls_task):
+            for t in (ws_task, funding_task, oi_task, ls_task, ticker_task, scan_task):
                 t.cancel()
 
 

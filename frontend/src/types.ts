@@ -107,6 +107,9 @@ export interface CoinSignal {
   momentum_detail: MomentumDetail | null;
   mtf_detail: MtfDetail | null;
   reason: string;
+  last_price: number;
+  price_change_24h_pct: number;
+  price_source: string;
 }
 
 export interface RiskOfRuin {
@@ -139,4 +142,6 @@ export interface ScanResult {
   circuit_breaker: boolean;
   circuit_breaker_reason: string;
   pipeline_stopped_reason: string;
+  last_update_ms: number;
+  feed_status: Record<string, string>;
 }

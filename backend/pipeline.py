@@ -13,6 +13,7 @@ QTNF Tool — Pipeline orchestrator (Section 01 — 8 sequential gates).
 """
 
 from datetime import datetime, timezone
+from time import time as _now_ms
 
 from btc_engine import detect_btc_event
 from constants import (
@@ -38,6 +39,7 @@ from qtnf_types import (
     RoRStatus,
     ScanResult,
     Session,
+    SignalType,
 )
 from regime import classify_regime
 from risk import build_trade_levels, compute_atr, compute_risk_of_ruin
@@ -53,7 +55,98 @@ from session import get_current_session, is_session_blocked
 TF_SECONDS = {"5m": 300, "15m": 900, "1h": 3600}
 
 
-def _fallback_scan(
+def _build_observation_signal(
+    coin: str,
+    state,
+    btc_candles,
+    primary_dir_hint: Direction,
+    session: Session,
+    btc_regime: Regime,
+) -> CoinSignal:
+    """Compute per-coin live metrics with no trade decision (observation mode).
+    Always returns a CoinSignal so the UI can show live prices/scores.
+    """
+    symbol = f"{coin}USDT"
+    cs = state.coins[symbol]
+    candles_5m = state.get_candles(symbol, "5m")
+    candles_15m = state.get_candles(symbol, "15m")
+    candles_1h = state.get_candles(symbol, "1h")
+
+    live_price, change_24h, price_src = state.get_live_price(coin)
+
+    if len(candles_5m) < 60:
+        sig = CoinSignal(
+            coin=coin,
+            score=composite_score(0, 0, 0, 0, 0),
+            direction=Direction.NoTrade,
+            decision=Decision.NoTrade,
+            mtf=MtfResult.Weak,
+            flags=["INSUFFICIENT_DATA"],
+            reason="Building history… need 60+ 5m candles.",
+        )
+        sig.last_price = live_price or (
+            candles_5m[-1].close if candles_5m else 0.0
+        )
+        sig.price_change_24h_pct = change_24h
+        sig.price_source = price_src
+        return sig
+
+    corr_score, corr_flags, corr_detail = compute_correlation(
+        btc_candles, candles_5m, cs.rho_history
+    )
+    regime_coin, _, regime_coin_score, regime_coin_detail = classify_regime(
+        candles_5m, regime_history=cs.regime_history
+    )
+    deriv_score, deriv_flags, deriv_detail = compute_derivatives_score(
+        coin, primary_dir_hint, cs.derivatives
+    )
+    mom_score, mom_detail = compute_momentum_score(candles_5m, primary_dir_hint)
+    mtf_result, mtf_adj, mtf_flags, mtf_detail = evaluate_mtf(
+        primary_dir_hint,
+        primary_score=0.0,
+        candles_15m=candles_15m,
+        candles_1h=candles_1h,
+    )
+    regime_score_final = max(regime_coin_score, 0.0)
+    score = composite_score(
+        corr_score, regime_score_final, deriv_score, mom_score, mtf_adj
+    )
+    mtf_detail.primary_score = score.composite
+
+    all_flags = list(
+        dict.fromkeys(corr_flags + deriv_flags + mtf_flags + ["OBSERVATION"])
+    )
+
+    sig = CoinSignal(
+        coin=coin,
+        score=score,
+        direction=Direction.NoTrade,
+        decision=Decision.NoTrade,
+        mtf=mtf_result,
+        flags=all_flags,
+        signal_type=SignalType.Nothing,
+        trade_levels=None,
+        confirmed_candles=cs.signal_confirmed_for,
+        entry_allowed=False,
+        correlation_detail=corr_detail,
+        regime_detail=regime_coin_detail,
+        derivatives_detail=deriv_detail,
+        momentum_detail=mom_detail,
+        mtf_detail=mtf_detail,
+        reason=(
+            f"LIVE: composite {score.composite:.1f}/100 "
+            f"(corr {corr_score:.0f}, reg {regime_score_final:.0f}, "
+            f"der {deriv_score:.0f}, mom {mom_score:.0f}). "
+            f"No trade — awaiting BTC event."
+        ),
+    )
+    sig.last_price = live_price or candles_5m[-1].close
+    sig.price_change_24h_pct = change_24h
+    sig.price_source = price_src
+    return sig
+
+
+def _scan_with_observation(
     state,
     session: Session,
     btc_event: bool,
@@ -64,8 +157,28 @@ def _fallback_scan(
     btc_regime: Regime,
     regime_candles: int,
     reason: str,
-    coins: list[CoinSignal] | None = None,
+    btc_candles,
 ) -> ScanResult:
+    """Build a ScanResult with all coins populated as live observations."""
+    primary_dir_hint = (
+        Direction.Long if btc_r_pct > 0
+        else Direction.Short if btc_r_pct < 0
+        else Direction.NoTrade
+    )
+    coin_signals: list[CoinSignal] = []
+    for coin in WATCHLIST:
+        coin_signals.append(
+            _build_observation_signal(
+                coin, state, btc_candles, primary_dir_hint, session, btc_regime
+            )
+        )
+    coin_signals.sort(key=lambda s: s.score.composite, reverse=True)
+    for i, s in enumerate(coin_signals, start=1):
+        s.rank = i
+
+    # Live BTC price for the top bar
+    btc_live, btc_change, _ = state.get_live_price("BTC")
+
     ror = compute_risk_of_ruin(trades_logged=len(state.trade_history))
     return ScanResult(
         timestamp_utc=datetime.now(timezone.utc).isoformat(),
@@ -78,7 +191,7 @@ def _fallback_scan(
         regime=btc_regime,
         regime_candles=regime_candles,
         session=session,
-        coins=coins or [],
+        coins=coin_signals,
         top_pick=None,
         daily_loss_pct=state.daily_loss_pct,
         open_positions=state.open_positions,
@@ -86,7 +199,13 @@ def _fallback_scan(
         circuit_breaker=state.circuit_breaker,
         circuit_breaker_reason=state.circuit_breaker_reason,
         pipeline_stopped_reason=reason,
+        last_update_ms=int(_now_ms() * 1000),
+        feed_status=state.get_feed_status(),
     )
+
+
+# Backwards compat alias used in earlier code paths
+_fallback_scan = _scan_with_observation
 
 
 def run_full_pipeline(state) -> ScanResult | None:
@@ -127,12 +246,13 @@ def run_full_pipeline(state) -> ScanResult | None:
 
     session = get_current_session(now)
 
-    # No live event AND no recent event memory → halt
+    # No live event AND no recent event memory → observation mode (live data, no trades)
     if not triggered and state.btc_event_candles_remaining == 0:
-        return _fallback_scan(
+        return _scan_with_observation(
             state, session, False, None, None, btc_r_pct, btc_theta,
             regime, regime_candles,
-            f"NO BTC EVENT (|r_BTC|={abs(btc_r_pct):.3f}% ≤ θ={btc_theta*100:.2f}%)",
+            f"OBSERVATION MODE — no BTC event (|r_BTC|={abs(btc_r_pct):.3f}% ≤ θ={btc_theta*100:.2f}%)",
+            btc_candles,
         )
 
     # Event direction we'll use (live event, or memory)
@@ -141,35 +261,39 @@ def run_full_pipeline(state) -> ScanResult | None:
 
     # ── GATE 2: Session Filter (Section 07) ──────────────────
     if is_session_blocked(session):
-        return _fallback_scan(
+        return _scan_with_observation(
             state, session, True, active_btc_dir, active_btc_mag,
             btc_r_pct, btc_theta, regime, regime_candles,
             f"SESSION_BLOCKED ({session.value})",
+            btc_candles,
         )
 
     # Circuit breaker active → no new entries
     if state.circuit_breaker:
-        return _fallback_scan(
+        return _scan_with_observation(
             state, session, True, active_btc_dir, active_btc_mag,
             btc_r_pct, btc_theta, regime, regime_candles,
             f"CIRCUIT_BREAKER_ACTIVE ({state.circuit_breaker_reason})",
+            btc_candles,
         )
 
     # ── GATE 5: Regime (BTC-level) — SIDEWAYS = STOP ─────────
     if regime == Regime.Sideways:
-        return _fallback_scan(
+        return _scan_with_observation(
             state, session, True, active_btc_dir, active_btc_mag,
             btc_r_pct, btc_theta, regime, regime_candles,
             "REGIME_SIDEWAYS (no trades during sideways markets)",
+            btc_candles,
         )
 
     # ── GATE 8 (early): Risk-of-Ruin sanity check ────────────
     ror = compute_risk_of_ruin(trades_logged=len(state.trade_history))
     if ror.status == RoRStatus.Critical:
-        return _fallback_scan(
+        return _scan_with_observation(
             state, session, True, active_btc_dir, active_btc_mag,
             btc_r_pct, btc_theta, regime, regime_candles,
             f"RISK_OF_RUIN_CRITICAL ({ror.ror_pct:.2f}%)",
+            btc_candles,
         )
 
     # ── GATE 3 + 4 + 6 + 7: per-coin scoring ─────────────────
@@ -310,26 +434,29 @@ def run_full_pipeline(state) -> ScanResult | None:
             f"{'ALLOWED' if entry_allowed else 'pending'}.",
         ]
 
-        coin_signals.append(
-            CoinSignal(
-                coin=coin,
-                score=score,
-                direction=eff_dir,
-                decision=decision,
-                mtf=mtf_result,
-                flags=all_flags,
-                signal_type=sig_type,
-                trade_levels=levels,
-                confirmed_candles=new_confirmed,
-                entry_allowed=entry_allowed,
-                correlation_detail=corr_detail,
-                regime_detail=regime_coin_detail,
-                derivatives_detail=deriv_detail,
-                momentum_detail=mom_detail,
-                mtf_detail=mtf_detail,
-                reason=" ".join(reason_parts),
-            )
+        live_price, change_24h, price_src = state.get_live_price(coin)
+        sig_obj = CoinSignal(
+            coin=coin,
+            score=score,
+            direction=eff_dir,
+            decision=decision,
+            mtf=mtf_result,
+            flags=all_flags,
+            signal_type=sig_type,
+            trade_levels=levels,
+            confirmed_candles=new_confirmed,
+            entry_allowed=entry_allowed,
+            correlation_detail=corr_detail,
+            regime_detail=regime_coin_detail,
+            derivatives_detail=deriv_detail,
+            momentum_detail=mom_detail,
+            mtf_detail=mtf_detail,
+            reason=" ".join(reason_parts),
         )
+        sig_obj.last_price = live_price or candles_5m[-1].close
+        sig_obj.price_change_24h_pct = change_24h
+        sig_obj.price_source = price_src
+        coin_signals.append(sig_obj)
 
     # Rank by composite (descending)
     coin_signals.sort(key=lambda s: s.score.composite, reverse=True)
@@ -364,4 +491,6 @@ def run_full_pipeline(state) -> ScanResult | None:
         circuit_breaker=state.circuit_breaker,
         circuit_breaker_reason=state.circuit_breaker_reason,
         pipeline_stopped_reason="",
+        last_update_ms=int(_now_ms() * 1000),
+        feed_status=state.get_feed_status(),
     )

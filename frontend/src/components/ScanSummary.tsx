@@ -72,21 +72,18 @@ export function ScanSummary() {
   if (!scan) {
     return (
       <div className="flex h-full items-center justify-center text-sm text-muted">
-        Awaiting first scan…
+        Connecting to live feed…
       </div>
     );
   }
 
-  if (scan.coins.length === 0) {
-    return (
-      <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center text-sm text-muted">
-        <div className="text-amber-400">No coin signals this cycle.</div>
-        <div className="text-xs">
-          Pipeline halted before per-coin scoring. See top bar for reason.
-        </div>
-      </div>
-    );
-  }
+  const fmtPrice = (p: number) => {
+    if (!p) return "—";
+    if (p >= 1000) return p.toLocaleString(undefined, { maximumFractionDigits: 2 });
+    if (p >= 1) return p.toFixed(3);
+    if (p >= 0.01) return p.toFixed(4);
+    return p.toFixed(6);
+  };
 
   return (
     <div className="overflow-y-auto">
@@ -95,16 +92,20 @@ export function ScanSummary() {
           <tr>
             <th className="px-2 py-2 text-left">#</th>
             <th className="px-2 py-2 text-left">Coin</th>
+            <th className="px-2 py-2 text-right">Price</th>
+            <th className="px-2 py-2 text-right">24h</th>
             <th className="px-2 py-2 text-left">Decision</th>
             <th className="px-2 py-2 text-left">Score</th>
             <th className="px-2 py-2 text-left">MTF</th>
             <th className="px-2 py-2 text-left">Conf</th>
-            <th className="px-2 py-2 text-left">Flags</th>
           </tr>
         </thead>
         <tbody>
           {scan.coins.map((c: CoinSignal) => {
             const active = c.coin === selectedCoin;
+            const ch = c.price_change_24h_pct ?? 0;
+            const chColor =
+              ch > 0 ? "text-long" : ch < 0 ? "text-short" : "text-muted";
             return (
               <tr
                 key={c.coin}
@@ -116,6 +117,12 @@ export function ScanSummary() {
                 <td className="px-2 py-2 font-mono text-muted">{c.rank}</td>
                 <td className={`px-2 py-2 font-medium ${directionColor(c.direction)}`}>
                   {c.coin}
+                </td>
+                <td className="px-2 py-2 text-right font-mono text-xs">
+                  {fmtPrice(c.last_price)}
+                </td>
+                <td className={`px-2 py-2 text-right font-mono text-xs ${chColor}`}>
+                  {ch ? `${ch >= 0 ? "+" : ""}${ch.toFixed(2)}%` : "—"}
                 </td>
                 <td className="px-2 py-2">
                   <span
@@ -136,10 +143,6 @@ export function ScanSummary() {
                   <span className={c.entry_allowed ? "text-long" : "text-muted"}>
                     {c.confirmed_candles}/2
                   </span>
-                </td>
-                <td className="px-2 py-2 font-mono text-[10px] text-muted truncate max-w-[140px]">
-                  {c.flags.length > 0 ? c.flags.slice(0, 2).join(", ") : "—"}
-                  {c.flags.length > 2 && ` +${c.flags.length - 2}`}
                 </td>
               </tr>
             );
